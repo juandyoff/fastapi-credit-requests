@@ -1,3 +1,4 @@
+import time
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
@@ -48,15 +49,29 @@ def desk(engine):
     return Desk(engine)
 
 
-def run_together(*calls):
-    def outcome(call):
-        try:
-            return call()
-        except AppError as error:
-            return error
+def outcome(call):
+    try:
+        return call()
+    except AppError as error:
+        return error
 
+
+def collide(engine, *calls):
+    """Holds the row until every call is waiting for it, so they really overlap."""
+    waiting = text("""
+        SELECT count(*) FROM pg_stat_activity
+        WHERE datname = current_database() AND wait_event_type = 'Lock'
+    """)
     with ThreadPoolExecutor(len(calls)) as pool:
-        return list(pool.map(outcome, calls))
+        with engine.begin() as holder, engine.connect() as observer:
+            holder.execute(text("SELECT 1 FROM credit_request FOR UPDATE"))
+            results = [pool.submit(outcome, call) for call in calls]
+            deadline = time.monotonic() + 10
+            while observer.execute(waiting).scalar_one() < len(calls):
+                assert time.monotonic() < deadline, "the calls never waited for the row"
+                observer.rollback()
+                time.sleep(0.02)
+        return [result.result() for result in results]
 
 
 def test_migration_matches_the_models(database_url, alembic_config):
@@ -115,11 +130,12 @@ def test_decision_on_terms_that_changed_is_refused(desk):
     assert desk.get(ANA, request.id).status == Status.UNDER_REVIEW
 
 
-def test_two_analysts_taking_the_same_request(desk):
+def test_two_analysts_taking_the_same_request(desk, engine):
     request = desk.new()
     analysts = [Actor(f"analyst{n}", Role.ANALYST) for n in range(8)]
-    results = run_together(
-        *[lambda a=a: desk.transition(a, request.id, Action.TAKE, 1, None) for a in analysts]
+    results = collide(
+        engine,
+        *[lambda a=a: desk.transition(a, request.id, Action.TAKE, 1, None) for a in analysts],
     )
 
     errors = [r for r in results if isinstance(r, AppError)]
@@ -127,9 +143,10 @@ def test_two_analysts_taking_the_same_request(desk):
     assert len(desk.history(ANA, request.id)) == 2
 
 
-def test_cancelling_while_the_analyst_approves(desk):
+def test_cancelling_while_the_analyst_approves(desk, engine):
     request = desk.under_review()
-    results = run_together(
+    results = collide(
+        engine,
         lambda: desk.transition(ANA, request.id, Action.APPROVE, 2, None),
         lambda: desk.transition(OLGA, request.id, Action.CANCEL, 2, "Customer changed their mind"),
     )
@@ -148,7 +165,8 @@ def test_applicant_can_only_have_one_open_request(desk):
 
 
 def test_same_applicant_submitted_at_the_same_time(desk):
-    results = run_together(*[desk.new] * 8)
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(outcome, [desk.new] * 8))
     assert sum(isinstance(r, DuplicateRequest) for r in results) == 7
 
 
