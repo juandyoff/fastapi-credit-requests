@@ -1,0 +1,45 @@
+x-app: &app
+  build: .
+  image: credit-requests
+  environment:
+    DATABASE_URL: postgresql+psycopg://credit:${DB_PASSWORD:?copy .env.example to .env}@db:5432/credit
+    JWT_SECRET: ${JWT_SECRET:?copy .env.example to .env}
+    ANALYST_LIMIT: ${ANALYST_LIMIT:-20000}
+    MAX_PAYMENT_TO_INCOME: ${MAX_PAYMENT_TO_INCOME:-0.30}
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: credit
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?copy .env.example to .env}
+      POSTGRES_DB: credit
+    volumes:
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U credit -h 127.0.0.1"]
+      interval: 2s
+      retries: 20
+
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health')"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  data:
